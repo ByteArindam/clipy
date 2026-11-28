@@ -77,9 +77,30 @@ describe("local transcription crash recovery", () => {
   it("recovers from one crash and preserves the other pieces", async () => {
     const input = await setup("crash-once");
 
+    const progressBeforeRestart: number[] = [];
+
     const result = await transcribeLocal(
-      input, "english-fast", modelRoot, engine,
+      {
+        ...input,
+        onProgress: (fraction) => {
+          input.onProgress(fraction);
+
+          // Observe progress after the crash but before the
+          // replacement worker starts processing other pieces.
+          if (
+            countEvents("start") === 1 &&
+            countEvents("crash") === 1
+          ) {
+            progressBeforeRestart.push(fraction);
+          }
+        },
+      },
+      "english-fast",
+      modelRoot,
+      engine,
     );
+
+    expect(progressBeforeRestart).toContain(0.4);
 
     expect(result.engine).toBe("local:english-fast");
     expect(result.language).toBe("en");
@@ -106,12 +127,31 @@ describe("local transcription crash recovery", () => {
       520500,
     ]);
 
+    // Confirm the replacement worker resumes the remaining pieces.
+    expect(
+      readFileSync(join(root, "events.log"), "utf8")
+        .trim()
+        .split(/\r?\n/),
+    ).toEqual([
+      "start",
+      "decode", "success",
+      "decode", "crash",
+      "start",
+      "decode", "success",
+      "decode", "success",
+      "decode", "success",
+    ]);
+
     expect(countEvents("start")).toBe(2);
     expect(countEvents("decode")).toBe(5);
     expect(countEvents("crash")).toBe(1);
     expect(countEvents("success")).toBe(4);
 
-    expect(input.progress.length).toBeGreaterThan(1);
+    // Every processed piece, including the failed one,
+    // contributes to transcription progress.
+    expect(input.progress).toEqual(
+      expect.arrayContaining([0.2, 0.4, 0.6, 0.8, 1]),
+    );
     expect(input.progress.at(-1)).toBe(1);
 
     expect(input.progress.every((value, index) =>
@@ -153,13 +193,21 @@ describe("local transcription crash recovery", () => {
   it("gives up after three workers die during initialization", async () => {
     const input = await setup("die-on-load");
 
-    await expect(
-      transcribeLocal(input, "english-fast", modelRoot, engine),
-    ).rejects.toThrow(
-      "Local transcription failed on every part of this recording.",
+    const error = await transcribeLocal(
+      input, "english-fast", modelRoot, engine,
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason,
     );
 
+    // Validate the restart budget independently of the error message.
     expect(countEvents("start")).toBe(3);
     expect(countEvents("decode")).toBe(0);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toHaveProperty(
+      "message",
+      "Local transcription failed on every part of this recording.",
+    );
   }, 15000);
 });
